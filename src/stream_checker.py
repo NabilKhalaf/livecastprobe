@@ -10,6 +10,8 @@ import logging
 import statistics
 import subprocess
 import threading
+import http.client
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from urllib.parse import urlparse
 import urllib.request
@@ -18,16 +20,17 @@ from tkinter import ttk, scrolledtext, messagebox
 
 # ================= CONFIGURATION GÉNÉRALE =================
 APP_NAME = "LiveCastProbe"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 USER_AGENT = f"{APP_NAME}-NetworkDiag/{APP_VERSION}"
 
 # Pause douce entre chaque connexion réseau pour ne jamais déclencher d'alerte IDS/IPS (anti-PortScan)
-POLITE_DELAY_SEC = 0.45
+POLITE_DELAY_SEC = 0.40
 
 # Plateformes publiques standards testées par défaut au Niveau 1 (100% neutre)
+# Note : YouTube utilise a.rtmp.youtube.com pour RTMP (1935) et a.rtmps.youtube.com pour RTMPS (443)
 PUBLIC_TARGETS = [
     {"name": "YouTube Live (RTMP - Port 1935)", "host": "a.rtmp.youtube.com", "port": 1935, "proto": "rtmp", "app": "live2"},
-    {"name": "YouTube Live (RTMPS - Port 443)", "host": "a.rtmp.youtube.com", "port": 443, "proto": "rtmps", "app": "live2"},
+    {"name": "YouTube Live (RTMPS - Port 443)", "host": "a.rtmps.youtube.com", "port": 443, "proto": "rtmps", "app": "live2"},
     {"name": "Facebook Live (RTMPS - Port 443)", "host": "live-api-s.facebook.com", "port": 443, "proto": "rtmps", "app": "rtmp"},
     {"name": "Twitch Ingest Europe (RTMP - Port 1935)", "host": "live-cdg.twitch.tv", "port": 1935, "proto": "rtmp", "app": "app"},
 ]
@@ -125,6 +128,22 @@ def parse_base_server_info(base_url: str):
     return {"scheme": scheme, "host": host, "port": port, "app": app_name, "normalized_base": raw.rstrip("/") + "/"}
 
 
+def classify_ssl_error(err: ssl.SSLCertVerificationError, host: str) -> tuple:
+    """Distingue un vrai remplacement de certificat par pare-feu (MITM/DPI) d'une erreur de nom de domaine."""
+    msg = str(err).lower()
+    if "hostname mismatch" in msg or "ip address mismatch" in msg or "doesn't match" in msg:
+        return (
+            "WARN",
+            f"Certificat SSL de {host} non concordant avec ce nom d'hôte (vérifiez l'URL exacte du serveur RTMPS).",
+            f"Hostname mismatch sur {host} ({err})"
+        )
+    return (
+        "FAIL",
+        f"Le pare-feu du lieu inspecte et modifie les connexions chiffrées vers {host} (bloque RTMPS / Facebook Live).",
+        f"INSPECTION SSL (MITM / DPI) DÉTECTÉE sur {host} | Erreur X.509: {err} | Action DSI: SSL Deep Inspection Bypass requis."
+    )
+
+
 # ================= NIVEAU 1 : DIAGNOSTIC RÉSEAU & PROTOCOLES (SANS CLÉ) =================
 
 def test_captive_portal():
@@ -149,7 +168,7 @@ def test_captive_portal():
         return "FAIL", "Navigation Web (port 80) bloquée ou absence de connexion Internet."
 
 
-def test_ssl_inspection(host="a.rtmp.youtube.com", port=443):
+def test_ssl_inspection(host="a.rtmps.youtube.com", port=443):
     logger.info(f"[TLS/DPI] Contrôle d'intégrité du certificat SSL sur {host}:{port}")
     ctx = ssl.create_default_context()
     try:
@@ -164,11 +183,12 @@ def test_ssl_inspection(host="a.rtmp.youtube.com", port=443):
                 logger.info(f"[TLS/DPI] Certificat authentique sur {host}:{port} ({ssock.version()}, {ms:.1f}ms) | Émetteur: {org} ({cn})")
                 return "OK", f"Connexion sécurisée ({host}:443) intègre : aucun déchiffrement abusif par le pare-feu."
     except ssl.SSLCertVerificationError as e:
-        logger.critical(
-            f"[TLS/DPI] INSPECTION SSL (MITM / DPI) DÉTECTÉE sur {host}:{port} | Erreur X.509: {e} | "
-            "Action DSI requise : exempter le flux de l'inspection SSL/TLS (SSL Deep Inspection Bypass)."
-        )
-        return "FAIL", f"Le pare-feu du lieu inspecte et modifie les connexions chiffrées vers {host} (bloque RTMPS / Facebook Live)."
+        st, user_msg, log_msg = classify_ssl_error(e, host)
+        if st == "FAIL":
+            logger.critical(f"[TLS/DPI] {log_msg}")
+        else:
+            logger.warning(f"[TLS/DPI] {log_msg}")
+        return st, user_msg
     except Exception as e:
         logger.error(f"[TLS/DPI] Échec connexion TLS {host}:{port} -> {type(e).__name__}: {e}")
         return "FAIL", f"Le port sécurisé 443 vers {host} est fermé sur ce réseau."
@@ -255,8 +275,9 @@ def test_rtmp_handshake_and_connect(name: str, host: str, port: int, use_ssl: bo
             return "WARN", f"{name} : port ouvert, mais réponse applicative incomplète (lancez le Niveau 2 pour confirmer)."
 
     except ssl.SSLCertVerificationError as e:
-        logger.error(f"[{proto}] Interception SSL sur {host}:{port} : {e}")
-        return "FAIL", f"{name} bloqué : certificat de sécurité remplacé par le pare-feu local."
+        st, user_msg, log_msg = classify_ssl_error(e, host)
+        logger.error(f"[{proto}] {log_msg}")
+        return st, f"{name} : {user_msg}"
     except Exception as e:
         logger.error(f"[{proto}] Échec sur {host}:{port} -> {type(e).__name__}: {e}")
         return "FAIL", f"{name} bloqué (port {port} fermé ou filtré)."
@@ -273,7 +294,7 @@ def test_srt_capability_stun():
             ip = socket.gethostbyname(host)
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.settimeout(2.0)
-                for _ in range(3):
+                for _ in range(4):
                     tx = os.urandom(12)
                     pkt = struct.pack(">HHI", 0x0001, 0x0000, 0x2112A442) + tx
                     t0 = time.perf_counter()
@@ -281,12 +302,12 @@ def test_srt_capability_stun():
                     data, _ = s.recvfrom(1024)
                     if len(data) >= 20 and data[:2] == b"\x01\x01" and data[8:20] == tx:
                         rtts.append((time.perf_counter() - t0) * 1000)
-                    time.sleep(0.15)
+                    time.sleep(0.1)
             if rtts:
                 avg_ms = statistics.mean(rtts)
                 jit_ms = statistics.stdev(rtts) if len(rtts) > 1 else 0.0
                 logger.info(f"[SRT/UDP] Transport UDP bidirectionnel OK via {host}:{port} | RTT={avg_ms:.1f}ms | Jitter={jit_ms:.2f}ms")
-                return "OK", f"Compatibilité SRT (flux UDP basse latence) validée ({avg_ms:.0f} ms)."
+                return "OK", f"Compatibilité SRT (flux UDP basse latence) validée ({avg_ms:.0f} ms, gigue UDP {jit_ms:.1f} ms)."
         except Exception as e:
             logger.debug(f"[SRT/UDP] Sonde STUN {host}:{port} sans réponse : {e}")
 
@@ -294,68 +315,141 @@ def test_srt_capability_stun():
     return "WARN", "Les flux UDP sont bloqués sur ce réseau : n'utilisez pas le SRT ici, privilégiez le RTMP ou RTMPS."
 
 
-def test_http_speed_and_jitter():
-    logger.info("[SPEEDTEST] Mesure HTTP/HTTPS neutre (Latence, Jitter, Download, Upload soutenu) via Cloudflare")
-    headers = {"User-Agent": USER_AGENT}
-    pings = []
+def _download_worker(host: str, ctx: ssl.SSLContext, duration_sec: float) -> int:
+    """Télécharge en continu pendant duration_sec sur une connexion HTTPS déjà établie (Keep-Alive)."""
+    total_bytes = 0
+    conn = http.client.HTTPSConnection(host, 443, timeout=10, context=ctx)
     try:
-        for _ in range(5):
+        conn.connect()
+        deadline = time.perf_counter() + duration_sec
+        while time.perf_counter() < deadline:
+            conn.request("GET", "/__down?bytes=10000000", headers={"User-Agent": USER_AGENT, "Connection": "keep-alive"})
+            resp = conn.getresponse()
+            while True:
+                data = resp.read(262144)
+                if not data:
+                    break
+                total_bytes += len(data)
+                if time.perf_counter() >= deadline:
+                    return total_bytes
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return total_bytes
+
+
+def _upload_worker(host: str, ctx: ssl.SSLContext, chunk: bytes, duration_sec: float) -> tuple:
+    """Envoie des blocs en continu sur une connexion HTTPS déjà établie (exclut le handshake TLS du calcul de débit)."""
+    total_bytes = 0
+    transfer_sec = 0.0
+    conn = http.client.HTTPSConnection(host, 443, timeout=15, context=ctx)
+    try:
+        conn.connect()
+        deadline = time.perf_counter() + duration_sec
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Content-Type": "application/octet-stream",
+            "Connection": "keep-alive",
+        }
+        while time.perf_counter() < deadline:
             t0 = time.perf_counter()
-            req = urllib.request.Request("https://speed.cloudflare.com/__down?bytes=0", headers=headers)
-            with urllib.request.urlopen(req, timeout=5) as r:
-                r.read()
+            conn.request("POST", "/__up", body=chunk, headers=headers)
+            resp = conn.getresponse()
+            resp.read()
+            dt = time.perf_counter() - t0
+            total_bytes += len(chunk)
+            transfer_sec += dt
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return total_bytes, transfer_sec
+
+
+def test_http_speed_and_jitter():
+    """
+    Mesure fiable de la latence, de la gigue (Jitter), du Download et de l'Upload soutenu via speed.cloudflare.com :
+    - Latence & Jitter mesurés sur une connexion HTTPS persistante (Keep-Alive) afin d'exclure le bruit des handshakes TLS.
+    - Download et Upload mesurés en multi-flux (4 connexions parallèles pendant 3.5-4s) sur sockets pré-connectés.
+    """
+    host = "speed.cloudflare.com"
+    ctx = ssl.create_default_context()
+    logger.info(f"[SPEEDTEST] Démarrage mesure persistante (Keep-Alive + Multi-flux) sur {host}")
+
+    pings = []
+    conn = http.client.HTTPSConnection(host, 443, timeout=6, context=ctx)
+    try:
+        conn.connect()
+        conn.request("GET", "/__down?bytes=0", headers={"User-Agent": USER_AGENT, "Connection": "keep-alive"})
+        conn.getresponse().read()
+
+        for _ in range(8):
+            t0 = time.perf_counter()
+            conn.request("GET", "/__down?bytes=0", headers={"User-Agent": USER_AGENT, "Connection": "keep-alive"})
+            conn.getresponse().read()
             pings.append((time.perf_counter() - t0) * 1000)
-            time.sleep(0.1)
-        valid = pings[1:] if len(pings) > 1 else pings
-        ping_ms = statistics.mean(valid)
-        jitter_ms = statistics.stdev(valid) if len(valid) > 1 else 0.0
+            time.sleep(0.05)
     except Exception as e:
-        logger.error(f"[SPEEDTEST] Échec test latence HTTPS : {e}")
+        logger.error(f"[SPEEDTEST] Échec mesure latence/gigue Keep-Alive : {e}")
         return "FAIL", "Impossible de mesurer la vitesse de connexion Internet."
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    if len(pings) < 3:
+        return "FAIL", "Mesure de latence incomplète (connexion instable ou bloquée)."
+
+    ping_median = statistics.median(pings)
+    diffs = [abs(pings[i] - pings[i - 1]) for i in range(1, len(pings))]
+    jitter_ms = statistics.mean(diffs) if diffs else 0.0
+    logger.debug(f"[SPEEDTEST] Échantillons RTT Keep-Alive (ms) : {[round(p, 1) for p in pings]}")
 
     down_mbps = 0.0
     try:
         t0 = time.perf_counter()
-        req = urllib.request.Request("https://speed.cloudflare.com/__down?bytes=8000000", headers=headers)
-        with urllib.request.urlopen(req, timeout=12) as r:
-            size = len(r.read())
-        down_mbps = (size * 8) / ((time.perf_counter() - t0) * 1_000_000)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(_download_worker, host, ctx, 3.5) for _ in range(4)]
+            total_down = sum(f.result() for f in futs)
+        dt_down = max(time.perf_counter() - t0, 0.1)
+        down_mbps = (total_down * 8) / (dt_down * 1_000_000)
     except Exception as e:
-        logger.warning(f"[SPEEDTEST] Download partiel/échoué : {e}")
+        logger.warning(f"[SPEEDTEST] Échec mesure Download : {e}")
 
-    up_samples = []
-    chunk = os.urandom(3_500_000)  # 3.5 Mo
+    up_mbps = 0.0
     try:
-        for i in range(3):
-            t0 = time.perf_counter()
-            req = urllib.request.Request(
-                "https://speed.cloudflare.com/__up",
-                data=chunk,
-                headers={**headers, "Content-Type": "application/octet-stream"},
-                method="POST"
-            )
-            with urllib.request.urlopen(req, timeout=15) as r:
-                r.read()
-            dt = time.perf_counter() - t0
-            mbps = (len(chunk) * 8) / (dt * 1_000_000)
-            up_samples.append(mbps)
-            logger.debug(f"[SPEEDTEST] Salve Upload #{i+1} : {mbps:.2f} Mbps ({dt:.2f}s)")
-            time.sleep(0.25)
+        chunk = os.urandom(4_000_000)
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(_upload_worker, host, ctx, chunk, 4.0) for _ in range(4)]
+            results = [f.result() for f in futs]
+        dt_up = max(time.perf_counter() - t0, 0.1)
+        total_up = sum(r[0] for r in results)
+        if total_up == 0:
+            raise RuntimeError("0 octet envoyé lors du test d'upload")
+        up_mbps = (total_up * 8) / (dt_up * 1_000_000)
     except Exception as e:
-        logger.error(f"[SPEEDTEST] Échec Upload HTTPS : {e}")
+        logger.error(f"[SPEEDTEST] Échec mesure Upload : {e}")
         return "FAIL", "Le test de débit montant (Upload) a été interrompu par le réseau."
 
-    up_min = min(up_samples)
     logger.info(
-        f"[SPEEDTEST] Bilan : Ping={ping_ms:.1f}ms | Jitter={jitter_ms:.2f}ms | "
-        f"Download={down_mbps:.2f}Mbps | Upload garanti (min/3)={up_min:.2f}Mbps"
+        f"[SPEEDTEST] Bilan : Ping médian={ping_median:.1f}ms | Gigue (RFC3550)={jitter_ms:.2f}ms | "
+        f"Download={down_mbps:.1f}Mbps | Upload={up_mbps:.1f}Mbps"
     )
 
-    if up_min < MIN_UPLOAD_MBPS:
-        return "FAIL", f"Débit d'envoi insuffisant ({up_min:.1f} Mbps mesurés, {MIN_UPLOAD_MBPS:.0f} Mbps minimum recommandés)."
+    if up_mbps < MIN_UPLOAD_MBPS:
+        return "FAIL", f"Débit d'envoi insuffisant ({up_mbps:.1f} Mbps mesurés, {MIN_UPLOAD_MBPS:.0f} Mbps minimum recommandés)."
     if jitter_ms > MAX_JITTER_MS:
-        return "WARN", f"Débit d'envoi correct ({up_min:.1f} Mbps), mais ligne instable (gigue de {jitter_ms:.0f} ms)."
-    return "OK", f"Débit d'envoi excellent et régulier : {up_min:.1f} Mbps garantis (Réception : {down_mbps:.1f} Mbps)."
+        return "WARN", f"Débit d'envoi suffisant ({up_mbps:.1f} Mbps), mais ligne instable (gigue de {jitter_ms:.1f} ms)."
+    return "OK", f"Connexion rapide et stable : {up_mbps:.1f} Mbps en envoi | {down_mbps:.1f} Mbps en réception (Ping {ping_median:.0f} ms, gigue {jitter_ms:.1f} ms)."
 
 
 # ================= NIVEAU 2 : TEST DE FLUX RÉEL & ENDURANCE (DÉTECTION COUPURE TARDIVE) =================
@@ -524,7 +618,6 @@ class LiveCastProbeApp:
             font=("Segoe UI", 9), fg="#555555"
         ).pack(anchor="w", pady=(0, 10))
 
-        # Panneau Serveur personnalisé (Optionnel au Niveau 1, Requis au Niveau 2)
         srv_box = tk.LabelFrame(
             root,
             text=" Serveur de diffusion personnalisé (Wowza, Nginx-RTMP, YouTube, Facebook, SRT...) ",
@@ -547,7 +640,7 @@ class LiveCastProbeApp:
 
         tk.Label(
             srv_box,
-            text="Exemple : rtmps://mon-serveur.domaine.com:443/application/   ou   rtmp://a.rtmp.youtube.com/live2/   (laissez vide au Niveau 1 pour tester uniquement YouTube/Facebook/Twitch)",
+            text="Exemple : rtmps://mon-serveur.domaine.com:443/application/   ou   rtmps://a.rtmps.youtube.com:443/live2/   (laissez vide au Niveau 1 pour tester YouTube/Facebook/Twitch)",
             font=("Segoe UI", 8), fg="#64748B"
         ).pack(anchor="w", pady=(0, 6))
 
@@ -647,12 +740,10 @@ class LiveCastProbeApp:
             base = "rtmp://" + base
         parsed = urlparse(base)
         if parsed.scheme.lower() == "srt":
-            # En SRT, l'URL complète (avec streamid éventuel) peut être directement dans base ou complétée par key
             full = f"{base.rstrip('/')}/{key}" if key and "streamid" not in base.lower() else base
             return full, key
         if key:
             return f"{base.rstrip('/')}/{key}", key
-        # Autorise aussi le cas où l'utilisateur a collé l'URL RTMP complète incluant déjà la clé dans le 1er champ
         parts = [p for p in parsed.path.split("/") if p]
         if len(parts) >= 2:
             return base, parts[-1]
@@ -700,7 +791,6 @@ class LiveCastProbeApp:
                 )
                 return
 
-        # Sauvegarde locale optionnelle de l'URL du serveur (sans la clé) sur le PC de l'opérateur
         if self.remember_srv_var.get():
             save_local_config(self.base_url_var.get(), self.bitrate_combo.current(), self.duration_combo.current())
         else:
@@ -744,13 +834,12 @@ class LiveCastProbeApp:
             self.record(st, msg, blockers, warnings)
             time.sleep(POLITE_DELAY_SEC)
 
-            ssl_host = custom_srv_info["host"] if (custom_srv_info and custom_srv_info["scheme"] == "rtmps") else "a.rtmp.youtube.com"
+            ssl_host = custom_srv_info["host"] if (custom_srv_info and custom_srv_info["scheme"] == "rtmps") else "a.rtmps.youtube.com"
             st, msg = test_ssl_inspection(ssl_host, 443)
             self.record(st, msg, blockers, warnings)
             self.set_progress(15)
             time.sleep(POLITE_DELAY_SEC)
 
-            # Construction dynamique de la liste des serveurs à tester (Serveur personnalisé s'il est saisi + Plateformes publiques)
             targets_to_check = list(PUBLIC_TARGETS)
             if custom_srv_info and custom_srv_info["scheme"] in ("rtmp", "rtmps"):
                 h = custom_srv_info["host"]
