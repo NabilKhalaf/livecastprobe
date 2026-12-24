@@ -47,7 +47,7 @@ Copy-Item $FfmpegDest -Destination (Join-Path $DistBin "ffmpeg.exe") -Force
 Write-Host "[4/5] Creation de la version Portable ZIP..." -ForegroundColor Yellow
 $ReleaseDir = Join-Path $RootDir "release_output"
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
-$PortableZip = Join-Path $ReleaseDir "LiveCastProbe-Portable-v1.3.0.zip"
+$PortableZip = Join-Path $ReleaseDir "LiveCastProbe-Portable-v1.3.1.zip"
 if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
 Compress-Archive -Path "dist\LiveCastProbe\*" -DestinationPath $PortableZip
 

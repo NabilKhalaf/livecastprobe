@@ -1,6 +1,6 @@
 ; Script Inno Setup 6 — Installateur complet LiveCastProbe + FFmpeg intégré
 #define MyAppName "LiveCastProbe"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.3.1"
 #define MyAppPublisher "LiveCastProbe Open Source Project"
 #define MyAppExeName "LiveCastProbe.exe"
 
