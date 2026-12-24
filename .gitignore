@@ -1,0 +1,12 @@
+# Dossiers de build, presets locaux et logs
+build/
+dist/
+release_output/
+bin/
+logs/
+local_presets.json
+*.spec
+__pycache__/
+*.pyc
+ffmpeg_temp/
+ffmpeg_temp.zip

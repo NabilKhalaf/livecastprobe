@@ -3,7 +3,7 @@
 **LiveCastProbe** est un outil open source de **diagnostic réseau pré-live** et de **test d'endurance vidéo réel** conçu pour les techniciens audiovisuels, régies de diffusion en direct et intégrateurs broadcast.
 
 Il permet de vérifier rapidement sur site qu'un réseau tiers (entreprise, collectivité, mairie, centre de congrès, site événementiel) autorise la diffusion vidéo en direct sans blocage ni coupure tardive vers :
-- **YouTube Live** (`a.rtmp.youtube.com` — TCP 1935 RTMP & TCP 443 RTMPS)
+- **YouTube Live** (`a.rtmp.youtube.com` (TCP 1935 RTMP) & `a.rtmps.youtube.com` (TCP 443 RTMPS))
 - **Facebook Live** (`live-api-s.facebook.com` — TCP 443 RTMPS)
 - **Twitch** (`live-cdg.twitch.tv` — TCP 1935 RTMP)
 - **N'importe quel serveur privé personnalisé** (Wowza Streaming Engine, Nginx-RTMP, Nimble, MediaMTX, Red5, serveur SRT...) saisi par l'opérateur
@@ -14,8 +14,8 @@ Il permet de vérifier rapidement sur site qu'un réseau tiers (entreprise, coll
 ## 📦 Téléchargement & Installation (Windows 10 / 11)
 
 Rendez-vous dans l'onglet **[Releases](../../releases)** à droite de cette page GitHub et téléchargez :
-1. **`LiveCastProbe-Setup-v1.3.0.exe`** *(Recommandé)* : Installateur Windows complet tout-en-un. Il installe automatiquement l'application, intègre **FFmpeg** (aucune installation manuelle requise), crée les raccourcis Bureau / Menu Démarrer et propose d'ajouter FFmpeg au `PATH` Windows.
-2. **`LiveCastProbe-Portable-v1.3.0.zip`** : Version portable sans installation (exécutable directement depuis une clé USB d'intervention).
+1. **`LiveCastProbe-Setup-v1.3.1.exe`** *(Recommandé)* : Installateur Windows complet tout-en-un. Il installe automatiquement l'application, intègre **FFmpeg** (aucune installation manuelle requise), crée les raccourcis Bureau / Menu Démarrer et propose d'ajouter FFmpeg au `PATH` Windows.
+2. **`LiveCastProbe-Portable-v1.3.1.zip`** : Version portable sans installation (exécutable directement depuis une clé USB d'intervention).
 
 👉 **Manuel complet d'utilisation et d'architecture technique : [`docs/README_LOGICIEL.md`](docs/README_LOGICIEL.md)**
 
@@ -74,8 +74,8 @@ powershell -ExecutionPolicy Bypass -File installer\build_all_windows.ps1
 ```
 
 Les paquets générés se trouvent dans `release_output\` :
-- `LiveCastProbe-Setup-v1.3.0.exe` (Installateur complet incluant FFmpeg)
-- `LiveCastProbe-Portable-v1.3.0.zip` (Archive portable autonome incluant FFmpeg)
+- `LiveCastProbe-Setup-v1.3.1.exe` (Installateur complet incluant FFmpeg)
+- `LiveCastProbe-Portable-v1.3.1.zip` (Archive portable autonome incluant FFmpeg)
 
 ---
 
