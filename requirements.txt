@@ -1,0 +1,3 @@
+# Aucune dépendance externe n'est requise à l'exécution (100% Python Standard Library).
+# PyInstaller est uniquement requis pour compiler le binaire Windows (.exe).
+pyinstaller>=6.10.0
